@@ -49,10 +49,12 @@ def claim_next():
 
 def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bool:
     with engine.begin() as connection:
+        now = now_ms()
         statement = runs.update().where(
             runs.c.id == run_id, runs.c.claim == claim, runs.c.status == Status.RUNNING,
+            runs.c.lease_at_ms > now,
         ).values(
-            status=Status.FAILED if error else Status.SUCCEEDED, finished_at_ms=now_ms(),
+            status=Status.FAILED if error else Status.SUCCEEDED, finished_at_ms=now,
             claim=None, lease_at_ms=None, error=error,
         )
         if connection.execute(statement).rowcount != 1:

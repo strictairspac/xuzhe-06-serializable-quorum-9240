@@ -1,12 +1,16 @@
 import logging
 import signal
 import threading
+import time
 
-from src.database import cache, worker_key
+from src.database import cache, engine, worker_key
+from src.domain.sandbox import sweep_leftovers
 from src.services.execution import execute_next
 
 
 logger = logging.getLogger(__name__)
+
+SWEEP_INTERVAL_S = 5.0
 
 
 def main():
@@ -28,8 +32,19 @@ def main():
 
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
+    # Sweep once at startup (covers tables orphaned by a previous crash) and
+    # then between executions, never while this worker is mid-run itself.
+    last_sweep = time.monotonic() - SWEEP_INTERVAL_S
     try:
         while not stopping.is_set():
+            if time.monotonic() - last_sweep >= SWEEP_INTERVAL_S:
+                last_sweep = time.monotonic()
+                try:
+                    dropped = sweep_leftovers(engine)
+                    if dropped:
+                        logger.info("Dropped %d leftover experiment table(s)", len(dropped))
+                except Exception:
+                    logger.exception("Experiment table sweep failed")
             try:
                 active = execute_next()
             except Exception:

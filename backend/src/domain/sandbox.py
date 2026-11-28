@@ -1,9 +1,19 @@
+import logging
 from contextlib import contextmanager
 from uuid import uuid4
 
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.domain.inputs import Assignment
+
+
+logger = logging.getLogger(__name__)
+
+SANDBOX_PREFIX = "relay_replay_"
+# A sweep must never stall the worker loop behind a table that a lingering
+# transaction still uses, so contended drops give up almost immediately.
+SWEEP_LOCK_TIMEOUT_MS = 500
 
 
 def _bind_timeouts(connection: Connection) -> None:
@@ -11,11 +21,15 @@ def _bind_timeouts(connection: Connection) -> None:
     connection.exec_driver_sql("SET LOCAL statement_timeout = '5s'")
 
 
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 @contextmanager
 def sandbox(db: Engine, roster: list[Assignment]):
     # PostgreSQL temporary tables belong to one connection. A unique ordinary
     # table allows both experiment sessions to see the same fixture.
-    table = f"relay_replay_{uuid4().hex}"
+    table = f"{SANDBOX_PREFIX}{uuid4().hex}"
     with db.begin() as connection:
         _bind_timeouts(connection)
         connection.exec_driver_sql(
@@ -32,6 +46,37 @@ def sandbox(db: Engine, roster: list[Assignment]):
         with db.begin() as connection:
             _bind_timeouts(connection)
             connection.exec_driver_sql(f"DROP TABLE {table}")
+
+
+def sweep_leftovers(db: Engine) -> list[str]:
+    """Drop experiment tables left behind by interrupted executions.
+
+    Tables locked by any session belong to a live execution (possibly a
+    concurrent drill whose previous attempt still has open transactions) and
+    are kept. A drop that still races a lock fails fast via lock_timeout and
+    is retried on a later sweep.
+    """
+    with db.connect() as connection:
+        names = list(connection.execute(
+            text(
+                "SELECT c.relname FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = current_schema() AND c.relkind = 'r' "
+                "AND starts_with(c.relname, :prefix) "
+                "AND NOT EXISTS (SELECT 1 FROM pg_locks l WHERE l.relation = c.oid)"
+            ),
+            {"prefix": SANDBOX_PREFIX},
+        ).scalars())
+    dropped = []
+    for name in names:
+        try:
+            with db.begin() as connection:
+                connection.exec_driver_sql(f"SET LOCAL lock_timeout = {SWEEP_LOCK_TIMEOUT_MS}")
+                connection.exec_driver_sql(f"DROP TABLE IF EXISTS {_quote_identifier(name)}")
+            dropped.append(name)
+        except SQLAlchemyError:
+            logger.info("Experiment table %s is still in use; keeping it for a later sweep", name)
+    return dropped
 
 
 def active_count(connection: Connection, table: str) -> int:
