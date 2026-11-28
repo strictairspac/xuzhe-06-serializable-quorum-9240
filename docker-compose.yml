@@ -1,0 +1,90 @@
+name: xuzhe-06-serializable-quorum
+x-app: &app
+  image: ${COMPOSE_PROJECT_NAME:-xuzhe-06-serializable-quorum}-app:local
+  env_file: .env
+  restart: "no"
+services:
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: ${COMPOSE_PROJECT_NAME:-xuzhe-06-serializable-quorum}-gateway
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-18475}:80"
+    volumes:
+      - ./gateway/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    <<: *app
+    container_name: ${COMPOSE_PROJECT_NAME:-xuzhe-06-serializable-quorum}-backend
+    build: ./backend
+    command: ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--limit-concurrency", "40"]
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-19475}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  worker:
+    <<: *app
+    container_name: ${COMPOSE_PROJECT_NAME:-xuzhe-06-serializable-quorum}-worker
+    command: ["python", "-m", "src.worker"]
+    stop_grace_period: 20s
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from src.database import cache, worker_key; assert cache.ttl(worker_key) > 0"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  db:
+    image: postgres:16-alpine
+    container_name: ${COMPOSE_PROJECT_NAME:-xuzhe-06-serializable-quorum}-db
+    ports:
+      - "127.0.0.1:${DB_PORT:-17975}:5432"
+    environment:
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+      start_period: 6s
+
+  redis:
+    image: redis:7-alpine
+    container_name: ${COMPOSE_PROJECT_NAME:-xuzhe-06-serializable-quorum}-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+volumes:
+  db-data:
+  redis-data:
